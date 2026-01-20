@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace Utilities {
@@ -56,19 +58,15 @@ private:
     }
     ~Callback() {}
 
-    CallbackFunction &operator=(const Callback &other) {
+    CallbackFunction &operator=(const CallbackFunction &other) {
       object_ = other.object_;
       callback_function_ = other.callback_function_;
       callback_address_ = other.callback_address_;
-    }
-
-    bool AreObjectsSame(const Callback &other) const {
-      return (object_ == other.object_);
+      return *this;
     }
 
     bool operator==(const Callback &other) const {
-      bool functions_are_same =
-          (callback_function_ == other.callback_function_);
+      bool functions_are_same = (callback_address_ == other.callback_address_);
       return AreObjectsSame(other) && functions_are_same;
     }
 
@@ -78,6 +76,10 @@ private:
       }
       return callback_function_(std::forward<Args>(args)...);
     }
+
+    bool AreObjectsSame(const Callback &other) const {
+      return (object_ == other.object_);
+    }
   };
 
 public:
@@ -86,8 +88,8 @@ public:
 
   Event &operator+=(const CallbackFunction &callback) {
     std::lock_guard<std::mutex> lock(vector_mutex_);
-    callback_list_.emplace_back(callback(callback));
-    return this;
+    callback_list_.emplace_back(Callback(callback));
+    return *this;
   }
 
   Event &operator-=(const CallbackFunction &callback) {
@@ -99,7 +101,27 @@ public:
         break;
       }
     }
-    return this;
+    return *this;
+  }
+
+  void operator()(Args... args) {
+    std::lock_guard<std::mutex> lock(vector_mutex_);
+    for (auto &item : cleanup_list_) {
+      auto it = std::find(callback_list_.begin(), callback_list_.end(), item);
+      if (it != callback_list_.end()) {
+        callback_list_.erase(it);
+      }
+    }
+    cleanup_list_.clear();
+    for (auto &callback : callback_list_) {
+      if (callback.should_remove_) {
+        callback_list_.erase(
+            std::remove(callback_list_.begin(), callback_list_.end(), callback),
+            callback_list_.end());
+        continue;
+      }
+      callback(std::forward<Args>(args)...);
+    }
   }
 
   template <typename TObject>

@@ -19,4 +19,6 @@ int main(int argc, char **argv) {
   Utilities::Event<int> test_event;
   TestClass test_class(10);
   test_event.AddMethod<TestClass>(&test_class, &TestClass::double_value);
+  test_event(3);
+  std::cout << test_class.value_ << std::endl;
 }
