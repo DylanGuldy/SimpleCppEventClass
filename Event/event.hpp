@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -19,17 +20,29 @@ private:
   private:
     void *object_;
     CallbackFunction callback_function_;
-    void *callback_address_;
+    std::unique_ptr<uint8_t[]> callback_address_;
+    size_t callback_size_;
 
   public:
     bool should_remove_ = false;
 
   public:
     Callback() {}
+
     template <typename TObject>
-    Callback(TObject *object, void (TObject::*method)(Args...)) noexcept {
+    Callback(TObject *object, void (TObject::*method)(Args...)) {
+      if (nullptr == object) {
+        throw std::invalid_argument("object pointer is null");
+      }
+      if (nullptr == method) {
+        throw std::invalid_argument("method pointer is null");
+      }
       object_ = object;
-      memcpy(callback_address_, &method, sizeof(method));
+      static_assert(sizeof(method) <= 32, "Member pointer too large");
+      callback_size_ = sizeof(method);
+      callback_address_ = std::make_unique<uint8_t[]>(callback_size_);
+      memcpy(callback_address_.get(), &method, sizeof(method));
+
       callback_function_ = [this, object, method](Args... args) {
         if (nullptr == object_) {
           should_remove_ = true;
@@ -41,33 +54,71 @@ private:
 
     Callback(CallbackFunction callback) {
       object_ = nullptr;
-      callback_address_ = nullptr;
+      static_assert(sizeof(callback) <= 32, "Member pointer too large");
+      callback_size_ = sizeof(callback);
+      callback_address_ = std::make_unique<uint8_t[]>(callback_size_);
+      memcpy(callback_address_.get(), &callback, sizeof(callback));
       callback_function_ = callback;
     }
+
     Callback(const Callback &other) noexcept {
       object_ = other.object_;
-      callback_address_ = other.callback_address_;
+      callback_size_ = other.callback_size_;
+      callback_address_ = std::make_unique<uint8_t[]>(callback_size_);
+      memcpy(callback_address_.get(), other.callback_address_.get(),
+             callback_size_);
       callback_function_ = other.callback_function_;
     }
-    Callback(CallbackFunction &&other) noexcept {
+
+    Callback(Callback &&other) noexcept {
       object_ = other.object_;
       callback_address_ = std::move(other.callback_address_);
-      callback_function_ = std::move(other.callback_);
+      callback_function_ = std::move(other.callback_function_);
+      callback_size_ = other.callback_size_;
+      should_remove_ = other.should_remove_;
       other.object_ = nullptr;
-      callback_function_ = nullptr;
+      other.callback_address_ = nullptr;
+      other.callback_function_ = nullptr;
+      other.callback_size_ = 0;
+      other.should_remove_ = false;
     }
+
     ~Callback() {}
 
-    CallbackFunction &operator=(const CallbackFunction &other) {
-      object_ = other.object_;
-      callback_function_ = other.callback_function_;
-      callback_address_ = other.callback_address_;
+    Callback &operator=(const Callback &other) {
+      if (this != &other) {
+        object_ = other.object_;
+        callback_size_ = other.callback_size_;
+        callback_address_ = std::make_unique<uint8_t[]>(callback_size_);
+        memcpy(callback_address_.get(), other.callback_address_.get(),
+               callback_size_);
+        callback_function_ = other.callback_function_;
+      }
+      return *this;
+    }
+
+    Callback &operator=(const CallbackFunction &other) {
+      object_ = nullptr;
+      callback_address_ = nullptr;
+      callback_size_ = 0;
+      callback_function_ = other;
       return *this;
     }
 
     bool operator==(const Callback &other) const {
-      bool functions_are_same = (callback_address_ == other.callback_address_);
-      return AreObjectsSame(other) && functions_are_same;
+      // I don't love this, the idea is to handle null function pointers,
+      // meaning lambdas. But this isn't equpt for lamdas.
+      if (callback_address_ == nullptr || other.callback_address_ == nullptr) {
+        return callback_address_ == other.callback_address_ &&
+               AreObjectsSame(other) && callback_size_ == other.callback_size_;
+      }
+
+      bool functions_are_same =
+          (memcmp(callback_address_.get(), other.callback_address_.get(),
+                  callback_size_) == 0);
+      bool function_sizes_are_same = (callback_size_ == other.callback_size_);
+      return AreObjectsSame(other) && functions_are_same &&
+             function_sizes_are_same;
     }
 
     void operator()(Args... args) {
@@ -94,8 +145,9 @@ public:
 
   Event &operator-=(const CallbackFunction &callback) {
     std::lock_guard<std::mutex> lock(vector_mutex_);
+    Callback callback_to_delete(callback);
     for (auto &registered_callback : callback_list_) {
-      if (registered_callback == Callback(callback)) {
+      if (registered_callback == callback_to_delete) {
         registered_callback.should_remove_ = true;
         cleanup_list_.emplace_back(registered_callback);
         break;
@@ -106,6 +158,8 @@ public:
 
   void operator()(Args... args) {
     std::lock_guard<std::mutex> lock(vector_mutex_);
+    // @todo: find a way to combine the next two steps
+    // First clean up any manually marked items for removal
     for (auto &item : cleanup_list_) {
       auto it = std::find(callback_list_.begin(), callback_list_.end(), item);
       if (it != callback_list_.end()) {
@@ -113,25 +167,40 @@ public:
       }
     }
     cleanup_list_.clear();
+
+    // Erase marked items, these are ones that were marked for removal during
+    // execution
+    callback_list_.erase(
+        std::remove_if(callback_list_.begin(), callback_list_.end(),
+                       [](const Callback &cb) { return cb.should_remove_; }),
+        callback_list_.end());
+
+    // Finally, call all the remaining callbacks
     for (auto &callback : callback_list_) {
-      if (callback.should_remove_) {
-        callback_list_.erase(
-            std::remove(callback_list_.begin(), callback_list_.end(), callback),
-            callback_list_.end());
-        continue;
-      }
       callback(std::forward<Args>(args)...);
     }
   }
 
   template <typename TObject>
   void AddMethod(TObject *object, void (TObject::*method)(Args...)) {
+    if (nullptr == object) {
+      throw std::invalid_argument("object pointer is null");
+    }
+    if (nullptr == method) {
+      throw std::invalid_argument("method pointer is null");
+    }
     std::lock_guard<std::mutex> lock(vector_mutex_);
     callback_list_.emplace_back(Callback(object, method));
   }
 
   template <typename TObject>
   void RemoveMethod(TObject *object, void (TObject::*method)(Args...)) {
+    if (nullptr == object) {
+      throw std::invalid_argument("object pointer is null");
+    }
+    if (nullptr == method) {
+      throw std::invalid_argument("method pointer is null");
+    }
     std::lock_guard<std::mutex> lock(vector_mutex_);
     Callback target_callback(object, method);
     for (auto &registered_callback : callback_list_) {
