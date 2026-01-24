@@ -12,6 +12,14 @@
 
 namespace Utilities {
 
+/**
+ * @brief An event class that registers simple function call backs and method
+ * call backs. Callbacks must return void and have the same args as the
+ * templated event calss. e.g. Event<int, float> means registered calbacks must
+ * be void function(int, float)
+ *
+ * @tparam Args
+ */
 template <typename... Args> class Event final {
 private:
   typedef typename std::function<void(Args...)> CallbackFunction;
@@ -29,6 +37,15 @@ private:
   public:
     Callback() {}
 
+    /**
+     * @brief Construct a Callback for a method using the object to call and the
+     * method
+     *
+     * @tparam TObject
+     * @param object Pointer to object
+     * @param method Method pointer, should return a void and have inputs that
+     * match Args...
+     */
     template <typename TObject>
     Callback(TObject *object, void (TObject::*method)(Args...)) {
       if (nullptr == object) {
@@ -52,6 +69,11 @@ private:
       };
     }
 
+    /**
+     * @brief Construct a new Callback object for a simple function
+     *
+     * @param callback function pointer for void function(Args)
+     */
     Callback(CallbackFunction callback) {
       object_ = nullptr;
       static_assert(sizeof(callback) <= 32, "Member pointer too large");
@@ -61,6 +83,11 @@ private:
       callback_function_ = callback;
     }
 
+    /**
+     * @brief Copy constructor
+     *
+     * @param other other object
+     */
     Callback(const Callback &other) noexcept {
       object_ = other.object_;
       callback_size_ = other.callback_size_;
@@ -70,6 +97,11 @@ private:
       callback_function_ = other.callback_function_;
     }
 
+    /**
+     * @brief Move constructor
+     *
+     * @param other
+     */
     Callback(Callback &&other) noexcept {
       object_ = other.object_;
       callback_address_ = std::move(other.callback_address_);
@@ -85,6 +117,12 @@ private:
 
     ~Callback() {}
 
+    /**
+     * @brief = operator
+     *
+     * @param other
+     * @return Callback&
+     */
     Callback &operator=(const Callback &other) {
       if (this != &other) {
         object_ = other.object_;
@@ -97,6 +135,12 @@ private:
       return *this;
     }
 
+    /**
+     * @brief = operator for simple function
+     *
+     * @param other
+     * @return Callback&
+     */
     Callback &operator=(const CallbackFunction &other) {
       object_ = nullptr;
       callback_address_ = nullptr;
@@ -105,6 +149,13 @@ private:
       return *this;
     }
 
+    /**
+     * @brief Comparison with another Callback
+     *
+     * @param other
+     * @return true
+     * @return false
+     */
     bool operator==(const Callback &other) const {
       // I don't love this, the idea is to handle null function pointers,
       // meaning lambdas. But this isn't equpt for lamdas.
@@ -134,15 +185,31 @@ private:
   };
 
 public:
+  /**
+   * @brief Empty constructor
+   *
+   */
   Event() {}
   ~Event() {}
 
+  /**
+   * @brief += operator to add a simple function callback
+   *
+   * @param callback
+   * @return Event&
+   */
   Event &operator+=(const CallbackFunction &callback) {
     std::lock_guard<std::mutex> lock(vector_mutex_);
     callback_list_.emplace_back(Callback(callback));
     return *this;
   }
 
+  /**
+   * @brief -= operator to remove a simple function callback
+   *
+   * @param callback
+   * @return Event&
+   */
   Event &operator-=(const CallbackFunction &callback) {
     std::lock_guard<std::mutex> lock(vector_mutex_);
     Callback callback_to_delete(callback);
@@ -156,6 +223,12 @@ public:
     return *this;
   }
 
+  /**
+   * @brief Call all registered callbacks with the provided args. This also
+   * cleans out all callbacks to be removed before execution
+   *
+   * @param args
+   */
   void operator()(Args... args) {
     std::lock_guard<std::mutex> lock(vector_mutex_);
     // @todo: find a way to combine the next two steps
@@ -181,6 +254,14 @@ public:
     }
   }
 
+  /**
+   * @brief Add a method callback
+   *
+   * @tparam TObject
+   * @param object Pointer to object
+   * @param method Method pointer, should return a void and have inputs that
+   * match Args...
+   */
   template <typename TObject>
   void AddMethod(TObject *object, void (TObject::*method)(Args...)) {
     if (nullptr == object) {
@@ -193,6 +274,14 @@ public:
     callback_list_.emplace_back(Callback(object, method));
   }
 
+  /**
+   * @brief Remove a method callback
+   *
+   * @tparam TObject
+   * @param object Pointer to object
+   * @param method Method pointer, should return a void and have inputs that
+   * match Args...
+   */
   template <typename TObject>
   void RemoveMethod(TObject *object, void (TObject::*method)(Args...)) {
     if (nullptr == object) {
